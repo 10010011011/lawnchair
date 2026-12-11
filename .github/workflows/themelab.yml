@@ -1,0 +1,82 @@
+name: ThemeLab build
+
+on:
+  push:
+    branches: ['16-dev']
+    paths-ignore: ['**.md', 'docs/**']
+  pull_request:
+    paths-ignore: ['**.md', 'docs/**']
+  workflow_dispatch:
+
+concurrency:
+  group: themelab-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: zulu
+          java-version: 21
+
+      - uses: gradle/actions/setup-gradle@v6
+
+      - name: Stable signing key
+        run: |
+          base64 -d ci/themelab.p12.b64 > "$RUNNER_TEMP/themelab.p12"
+          keytool -list -keystore "$RUNNER_TEMP/themelab.p12" -storepass themelab | tail -2
+          printf 'storeFile=%s\nstorePassword=themelab\nkeyAlias=themelab\nkeyPassword=themelab\n' "$RUNNER_TEMP/themelab.p12" > keystore.properties
+
+      - name: Build debug APK
+        id: build
+        run: |
+          set -o pipefail
+          ./gradlew --no-scan assembleLawnWithQuickstepGithubDebug 2>&1 | tee build.log
+
+      - name: Publish APK
+        id: release
+        if: steps.build.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            TAG="pr-${{ github.event.number }}"; SHA="${{ github.event.pull_request.head.sha }}"
+          else
+            TAG="latest"; SHA="${{ github.sha }}"
+          fi
+          mkdir -p out
+          APK=$(find build/outputs/apk -name '*.apk' | head -1)
+          cp "$APK" out/ThemeLab-debug.apk
+          gh release delete "$TAG" --cleanup-tag -y 2>/dev/null || true
+          gh release create "$TAG" out/ThemeLab-debug.apk --prerelease --target "$SHA" \
+            --title "ThemeLab $TAG (run ${{ github.run_number }})" --notes "Commit $SHA"
+          echo "url=${{ github.server_url }}/${{ github.repository }}/releases/download/$TAG/ThemeLab-debug.apk" >> "$GITHUB_OUTPUT"
+
+      - name: Report on PR
+        if: always() && github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          RUN="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          if [ "${{ steps.build.outcome }}" = "success" ]; then
+            BODY="Build OK (run [#${{ github.run_number }}]($RUN)). APK: ${{ steps.release.outputs.url }}"
+          else
+            if [ -f build.log ]; then
+              ERR=$( { grep -nE '^e: |: error:|error:|What went wrong|Execution failed|Could not |FAILED' build.log | head -60; echo '--- tail ---'; tail -n 30 build.log; } | cut -c1-300 | head -c 50000 )
+            else
+              ERR="Failed before the Gradle build (see run log)."
+            fi
+            BODY=$(printf 'Build FAILED (run [#%s](%s))\n\n```\n%s\n```' "${{ github.run_number }}" "$RUN" "$ERR")
+          fi
+          gh pr comment "${{ github.event.number }}" --body "$BODY"
